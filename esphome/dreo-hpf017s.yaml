@@ -1,0 +1,806 @@
+# Dreo PolyFan 517S (DR-HPF017S — MBL01 / BL2028N / BK7231N)
+# Full local ESPHome control (decoded from stock 3.8.3 CBOR DP table + live UART verify)
+#
+# Wire DP Map (55 AA framing @ 115200 baud, TX1/RX1):
+#   0x01 (t1 bool)  fanon          0x0B (t2 int32) temperature (°F, RO)
+#   0x02 (t2 int32) mode (1..6)    0x0C (t2 int32) timeron.du (min)
+#   0x04 (t2 int32) windlevel 1-12 0x0D (t2 int32) timeroff.du (min)
+#   0x05 (t2 int32) oscmode (0..3) 0x0E (t1 bool)  scheon
+#   0x06 (t3 str)   customconf     0x0F (t2 int32) wrong (fault code, RO)
+#   0x07 (t3 str)   cruiseconf     0x10 (t1 bool)  lighton (display light)
+#   0x08 (t3 str)   fixedconf      0x11 (t1 bool)  childlockon
+#   0x09 (t1 bool)  muteon         0x12 (t2 int32) tempoffset
+#   0x0A (t1 bool)  alignon        0x13 (t1 bool)  atmon (RGB light power)
+#   0x14 (t2 int32) atmmode        0x15 (t2 int32) atmbri (1..3)
+#   0x16 (t2 int32) atmspeed       0x17 (t2 int32) atmcolor (0xRRGGBB)
+
+esphome:
+  name: dreo-517s
+  friendly_name: "Dreo PolyFan 517S"
+  project:
+    name: "Dreo.PolyFan 517S (DR-HPF017S)"
+    version: "1.0.0"
+  on_boot:
+    priority: -100
+    then:
+      - delay: 4s
+      - script.execute: send_heartbeat
+      - delay: 500ms
+      - script.execute: send_online_status
+      - delay: 500ms
+      - script.execute: send_state_query
+  platformio_options:
+    board_build.bkcrypt_coeffs: "00000000000000000000000000000000"
+    board_build.bkota.key: "0123456789ABCDEF0123456789ABCDEF"
+    board_build.bkota.iv: "0123456789ABCDEF"
+    board_flash.calibration: "0x1E0000+0x1000"
+    board_flash.download: "0x132000+0xAE000"
+
+bk72xx:
+  board: generic-bk7231n-qfn32-tuya
+  framework:
+    version: latest
+
+logger:
+  level: INFO
+  baud_rate: 0   # Keep UART1 free for fan MCU
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+  ap:
+    ssid: "Dreo517S-Rescue"
+    password: "CHANGE_ME_rescue_ap_password"
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+
+web_server:
+  port: 80
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+uart:
+  id: uart_bus
+  tx_pin: TX1
+  rx_pin: RX1
+  baud_rate: 115200
+  rx_buffer_size: 1024
+
+globals:
+  - id: g_seq
+    type: int
+    restore_value: false
+    initial_value: "1"
+  - id: g_syncing
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: rxbuf
+    type: std::vector<uint8_t>
+    restore_value: false
+  # Cached multi-field DP state
+  - id: g_oscmode
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: g_last_oscmode
+    type: int
+    restore_value: false
+    initial_value: "1"
+  - id: g_v_angle
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: g_h_angle
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: g_v_top
+    type: int
+    restore_value: false
+    initial_value: "90"
+  - id: g_h_right
+    type: int
+    restore_value: false
+    initial_value: "60"
+  - id: g_v_bottom
+    type: int
+    restore_value: false
+    initial_value: "-30"
+  - id: g_h_left
+    type: int
+    restore_value: false
+    initial_value: "-60"
+  - id: g_rgb_color
+    type: int
+    restore_value: false
+    initial_value: "16777215"
+  - id: g_atmbri
+    type: int
+    restore_value: false
+    initial_value: "3"
+  - id: g_atmon
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+script:
+  - id: send_frame_raw
+    parameters:
+      cmd: int
+      b0: int
+      b1: int
+      plen: int
+    then:
+      - lambda: |-
+          uint8_t seq = (uint8_t) id(g_seq);
+          id(g_seq) = (id(g_seq) + 1) & 0xFF;
+          uint8_t f[16] = {0x55, 0xAA, 0x00, seq, (uint8_t)cmd, 0x00, 0x00, (uint8_t)plen};
+          if (plen >= 1) f[8] = (uint8_t)b0;
+          if (plen >= 2) f[9] = (uint8_t)b1;
+          uint8_t c = 0;
+          for (int i = 0; i < 8 + plen; i++) c += f[i];
+          f[8 + plen] = c;
+          id(uart_bus).write_array(f, 9 + plen);
+
+  - id: send_dp_bool
+    parameters:
+      dp: int
+      val: bool
+    then:
+      - lambda: |-
+          if (id(g_syncing)) return;
+          uint8_t seq = (uint8_t) id(g_seq);
+          id(g_seq) = (id(g_seq) + 1) & 0xFF;
+          uint8_t f[15] = {
+            0x55, 0xAA, 0x00, seq, 0x06, 0x00, 0x00, 0x06,
+            (uint8_t)dp, 0x01, 0x01, 0x00, 0x01, (uint8_t)(val ? 1 : 0), 0x00
+          };
+          uint8_t s = 0; for (int i = 0; i < 14; i++) s += f[i]; f[14] = s;
+          id(uart_bus).write_array(f, 15);
+          ESP_LOGI("dreo", "TX dp 0x%02X (bool) = %d", dp, val ? 1 : 0);
+
+  - id: send_dp_int
+    parameters:
+      dp: int
+      val: int
+    then:
+      - lambda: |-
+          if (id(g_syncing)) return;
+          uint8_t seq = (uint8_t) id(g_seq);
+          id(g_seq) = (id(g_seq) + 1) & 0xFF;
+          uint32_t u = (uint32_t) val;
+          uint8_t f[18] = {
+            0x55, 0xAA, 0x00, seq, 0x06, 0x00, 0x00, 0x09,
+            (uint8_t)dp, 0x01, 0x02, 0x00, 0x04,
+            (uint8_t)((u >> 24) & 0xFF), (uint8_t)((u >> 16) & 0xFF),
+            (uint8_t)((u >> 8) & 0xFF),  (uint8_t)(u & 0xFF), 0x00
+          };
+          uint8_t s = 0; for (int i = 0; i < 17; i++) s += f[i]; f[17] = s;
+          id(uart_bus).write_array(f, 18);
+          ESP_LOGI("dreo", "TX dp 0x%02X (int32) = %d", dp, val);
+
+  - id: send_dp_str
+    parameters:
+      dp: int
+      val: string
+    then:
+      - lambda: |-
+          if (id(g_syncing)) return;
+          uint8_t seq = (uint8_t) id(g_seq);
+          id(g_seq) = (id(g_seq) + 1) & 0xFF;
+          uint16_t slen = val.size();
+          if (slen > 80) slen = 80;
+          uint16_t plen = 5 + slen;
+          std::vector<uint8_t> f;
+          f.reserve(9 + plen);
+          f.push_back(0x55); f.push_back(0xAA); f.push_back(0x00); f.push_back(seq);
+          f.push_back(0x06); f.push_back(0x00);
+          f.push_back((uint8_t)((plen >> 8) & 0xFF));
+          f.push_back((uint8_t)(plen & 0xFF));
+          f.push_back((uint8_t)dp); f.push_back(0x01); f.push_back(0x03);
+          f.push_back((uint8_t)((slen >> 8) & 0xFF));
+          f.push_back((uint8_t)(slen & 0xFF));
+          for (uint16_t i = 0; i < slen; i++) f.push_back((uint8_t)val[i]);
+          uint8_t s = 0; for (auto b : f) s += b;
+          f.push_back(s);
+          id(uart_bus).write_array(f.data(), f.size());
+          ESP_LOGI("dreo", "TX dp 0x%02X (str) = \"%s\"", dp, val.c_str());
+
+  - id: send_heartbeat
+    then:
+      - script.execute: { id: send_frame_raw, cmd: 0x00, b0: 0, b1: 0, plen: 0 }
+
+  - id: send_online_status
+    then:
+      - script.execute: { id: send_frame_raw, cmd: 0x03, b0: 0x04, b1: 0x01, plen: 2 }
+      - script.execute: { id: send_frame_raw, cmd: 0x03, b0: 0x05, b1: 0x01, plen: 2 }
+      - script.execute: { id: send_frame_raw, cmd: 0x03, b0: 0x00, b1: 0x01, plen: 2 }
+
+  - id: send_state_query
+    then:
+      - script.execute: { id: send_frame_raw, cmd: 0x08, b0: 0, b1: 0, plen: 0 }
+
+  # Debounced pan/tilt senders so HA sliders don't flood the 3D stepper motors
+  - id: push_fixedconf
+    mode: restart
+    then:
+      - delay: 600ms
+      - lambda: |-
+          char s[24];
+          snprintf(s, sizeof(s), "%d,%d", id(g_v_angle), id(g_h_angle));
+          id(send_dp_str)->execute(0x08, std::string(s));
+
+  - id: push_cruiseconf
+    mode: restart
+    then:
+      - delay: 600ms
+      - lambda: |-
+          char s[36];
+          snprintf(s, sizeof(s), "%d,%d,%d,%d",
+                   id(g_v_top), id(g_h_right), id(g_v_bottom), id(g_h_left));
+          id(send_dp_str)->execute(0x07, std::string(s));
+
+  - id: push_oscmode
+    parameters:
+      val: int
+    then:
+      - lambda: |-
+          id(g_oscmode) = val;
+          if (val > 0) id(g_last_oscmode) = val;
+          id(send_dp_int)->execute(0x05, val);
+
+  # Debounced RGB light updater (bundles on/off + brightness + color cleanly)
+  - id: push_rgb_state
+    mode: restart
+    then:
+      - delay: 150ms
+      - lambda: |-
+          if (id(g_syncing)) return;
+          auto vals = id(rgb_light).current_values;
+          bool on = vals.is_on();
+          if (!on) {
+            if (id(g_atmon)) {
+              id(g_atmon) = false;
+              id(send_dp_bool)->execute(0x13, false);
+            }
+            return;
+          }
+          if (!id(g_atmon)) {
+            id(g_atmon) = true;
+            id(send_dp_bool)->execute(0x13, true);
+          }
+          int bri = (int) roundf(vals.get_brightness() * 2.0f) + 1;  // 1..3
+          if (bri < 1) bri = 1;
+          if (bri > 3) bri = 3;
+          if (bri != id(g_atmbri)) {
+            id(g_atmbri) = bri;
+            id(send_dp_int)->execute(0x15, bri);
+          }
+          int r = (int) roundf(vals.get_red() * 255.0f);
+          int g = (int) roundf(vals.get_green() * 255.0f);
+          int b = (int) roundf(vals.get_blue() * 255.0f);
+          int col = ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+          if (col != id(g_rgb_color)) {
+            id(g_rgb_color) = col;
+            id(send_dp_int)->execute(0x17, col);
+          }
+
+interval:
+  - interval: 10s
+    then:
+      - script.execute: send_heartbeat
+
+  - interval: 100ms
+    then:
+      - lambda: |-
+          while (id(uart_bus).available()) {
+            uint8_t b;
+            id(uart_bus).read_byte(&b);
+            id(rxbuf).push_back(b);
+          }
+          auto &buf = id(rxbuf);
+          while (buf.size() >= 9) {
+            size_t i = 0;
+            while (i + 1 < buf.size() && !(buf[i] == 0x55 && buf[i + 1] == 0xAA)) i++;
+            if (i > 0) buf.erase(buf.begin(), buf.begin() + i);
+            if (buf.size() < 9) break;
+            uint16_t len = ((uint16_t)buf[6] << 8) | buf[7];
+            if (len > 512) { buf.erase(buf.begin(), buf.begin() + 2); continue; }
+            if (buf.size() < 9u + len) break;
+
+            uint8_t cmd = buf[4], seq = buf[3];
+            uint8_t sum = 0;
+            for (int k = 0; k < 8 + len; k++) sum += buf[k];
+            if (sum != buf[8 + len]) { buf.erase(buf.begin(), buf.begin() + 2); continue; }
+
+            if (cmd == 0x04 || cmd == 0x10 || cmd == 0x0E) {
+              uint8_t f[9] = {0x55, 0xAA, 0x00, seq, 0x04, 0x00, 0x00, 0x00, 0x00};
+              uint8_t s2 = 0; for (int k = 0; k < 8; k++) s2 += f[k]; f[8] = s2;
+              id(uart_bus).write_array(f, 9);
+            } else if (cmd == 0x07 && len > 0) {
+              uint8_t f[9] = {0x55, 0xAA, 0x00, seq, 0x07, 0x00, 0x00, 0x00, 0x00};
+              uint8_t s3 = 0; for (int k = 0; k < 8; k++) s3 += f[k]; f[8] = s3;
+              id(uart_bus).write_array(f, 9);
+
+              id(g_syncing) = true;
+              bool fan_dirty = false;
+              bool has_fan_on = false;   bool v_fan_on = false;
+              bool has_fan_spd = false;  int  v_fan_spd = 1;
+              bool has_fan_osc = false;  bool v_fan_osc = false;
+              bool has_fan_mode = false; const char *v_fan_mode = "Normal";
+              bool rgb_dirty = false;
+              std::string dump;
+              int pos = 0;
+
+              while (pos + 5 <= len) {
+                uint8_t rid   = buf[8 + pos];
+                uint8_t rty   = buf[8 + pos + 2];
+                uint16_t rlen = ((uint16_t)buf[8 + pos + 3] << 8) | buf[8 + pos + 4];
+                if (pos + 5 + rlen > len) break;
+
+                uint32_t uv = 0;
+                int32_t sv = 0;
+                std::string sval;
+                if (rty == 3) {
+                  sval.assign(reinterpret_cast<const char *>(&buf[8 + pos + 5]), rlen);
+                } else {
+                  for (int q = 0; q < rlen && q < 4; q++) uv = (uv << 8) | buf[8 + pos + 5 + q];
+                  sv = (int32_t) uv;
+                }
+
+                // Append to diagnostic DP dump
+                char item[64];
+                if (rty == 3) snprintf(item, sizeof(item), "%02X=\"%s\" ", rid, sval.c_str());
+                else snprintf(item, sizeof(item), "%02X=%d ", rid, sv);
+                if (dump.size() < 220) dump += item;
+
+                switch (rid) {
+                  case 0x01:  // fanon
+                    has_fan_on = true; v_fan_on = (uv != 0);
+                    fan_dirty = true;
+                    break;
+                  case 0x02: {  // mode (1=Normal, 2=Auto, 3=Sleep, 4=Natural, 5=Turbo, 6=Custom — verify live!)
+                    switch (sv) {
+                      case 1: v_fan_mode = "Normal";  break;
+                      case 2: v_fan_mode = "Auto";    break;
+                      case 3: v_fan_mode = "Sleep";   break;
+                      case 4: v_fan_mode = "Natural"; break;
+                      case 5: v_fan_mode = "Turbo";   break;
+                      case 6: v_fan_mode = "Custom";  break;
+                    }
+                    has_fan_mode = true;
+                    fan_dirty = true;
+                    break;
+                  }
+                  case 0x04:  // windlevel (1..12)
+                    if (sv >= 1 && sv <= 12) {
+                      has_fan_spd = true; v_fan_spd = sv;
+                      fan_dirty = true;
+                    }
+                    break;
+                  case 0x05: {  // oscmode (0=Off, 1=Horiz, 2=Vert, 3=Both)
+                    id(g_oscmode) = sv;
+                    if (sv > 0) id(g_last_oscmode) = sv;
+                    has_fan_osc = true; v_fan_osc = (sv > 0);
+                    fan_dirty = true;
+                    id(h_osc_sw).publish_state((sv & 1) != 0);
+                    id(v_osc_sw).publish_state((sv & 2) != 0);
+                    const char *oname = (sv == 1) ? "Horizontal" : (sv == 2) ? "Vertical" : (sv == 3) ? "Both (3D)" : "Off";
+                    id(osc_mode_sel).publish_state(oname);
+                    break;
+                  }
+                  case 0x07: {  // cruiseconf "V_top,H_right,V_bottom,H_left"
+                    int vt, hr, vb, hl;
+                    if (sscanf(sval.c_str(), "%d,%d,%d,%d", &vt, &hr, &vb, &hl) == 4) {
+                      id(g_v_top) = vt; id(g_h_right) = hr; id(g_v_bottom) = vb; id(g_h_left) = hl;
+                      id(osc_v_top).publish_state(vt);
+                      id(osc_h_right).publish_state(hr);
+                      id(osc_v_bottom).publish_state(vb);
+                      id(osc_h_left).publish_state(hl);
+                    }
+                    break;
+                  }
+                  case 0x08: {  // fixedconf "V,H"
+                    int va, ha;
+                    if (sscanf(sval.c_str(), "%d,%d", &va, &ha) == 2) {
+                      id(g_v_angle) = va; id(g_h_angle) = ha;
+                      id(v_angle_num).publish_state(va);
+                      id(h_angle_num).publish_state(ha);
+                    }
+                    break;
+                  }
+                  case 0x09:  // muteon (1 = muted -> Panel Sound = !muteon)
+                    id(panel_sound_sw).publish_state(uv == 0);
+                    break;
+                  case 0x0A:  // alignon
+                    id(auto_align_sw).publish_state(uv != 0);
+                    break;
+                  case 0x0B:  // temperature (°F)
+                    if (sv > 0 && sv < 150) id(temp_sensor).publish_state((float) sv);
+                    break;
+                  case 0x0C:  // timeron.du
+                    id(timer_on_num).publish_state((float) sv);
+                    break;
+                  case 0x0D:  // timeroff.du
+                    id(timer_off_num).publish_state((float) sv);
+                    break;
+                  case 0x0F:  // wrong
+                    id(fault_sensor).publish_state((float) sv);
+                    break;
+                  case 0x10:  // lighton (display light)
+                    id(display_light_sw).publish_state(uv != 0);
+                    break;
+                  case 0x11:  // childlockon
+                    id(child_lock_sw).publish_state(uv != 0);
+                    break;
+                  case 0x12:  // tempoffset
+                    id(temp_offset_num).publish_state((float) sv);
+                    break;
+                  case 0x13:  // atmon
+                    id(g_atmon) = (uv != 0);
+                    rgb_dirty = true;
+                    break;
+                  case 0x14: {  // atmmode (1=Solid, 2=Color Cycle, 3=Breathing)
+                    const char *rname = (sv == 2) ? "Cycle" : (sv == 3) ? "Breath" : "Constant";
+                    id(rgb_mode_sel).publish_state(rname);
+                    break;
+                  }
+                  case 0x15:  // atmbri (1..3)
+                    if (sv >= 1 && sv <= 3) { id(g_atmbri) = sv; rgb_dirty = true; }
+                    break;
+                  case 0x16:  // atmspeed
+                    id(rgb_speed_num).publish_state((float) sv);
+                    break;
+                  case 0x17:  // atmcolor (0xRRGGBB)
+                    id(g_rgb_color) = sv;
+                    rgb_dirty = true;
+                    break;
+                }
+                pos += 5 + rlen;
+              }
+
+              if (fan_dirty) {
+                auto fcall = id(main_fan).make_call();
+                if (has_fan_on)   fcall.set_state(v_fan_on);
+                if (has_fan_spd)  fcall.set_speed(v_fan_spd);
+                if (has_fan_osc)  fcall.set_oscillating(v_fan_osc);
+                if (has_fan_mode) fcall.set_preset_mode(v_fan_mode);
+                fcall.perform();
+              }
+              if (rgb_dirty) {
+                auto call = id(rgb_light).make_call();
+                call.set_state(id(g_atmon));
+                if (id(g_atmon)) {
+                  float bri = (id(g_atmbri) == 1) ? 0.33f : (id(g_atmbri) == 2) ? 0.67f : 1.0f;
+                  call.set_brightness(bri);
+                  call.set_rgb(((id(g_rgb_color) >> 16) & 0xFF) / 255.0f,
+                               ((id(g_rgb_color) >> 8) & 0xFF) / 255.0f,
+                               (id(g_rgb_color) & 0xFF) / 255.0f);
+                }
+                call.set_transition_length(0);
+                call.perform();
+              }
+              if (dump != id(dp_dump).state) id(dp_dump).publish_state(dump);
+              id(g_syncing) = false;
+            }
+            buf.erase(buf.begin(), buf.begin() + 9 + len);
+          }
+          if (buf.size() > 1536) buf.clear();
+
+# --- Main Fan Entity ---
+fan:
+  - platform: template
+    id: main_fan
+    name: None   # Uses device friendly_name
+    speed_count: 12
+    has_oscillating: true
+    preset_modes:
+      - Normal
+      - Auto
+      - Sleep
+      - Natural
+      - Turbo
+      - Custom
+    on_turn_on:
+      - script.execute: { id: send_dp_bool, dp: 0x01, val: true }
+    on_turn_off:
+      - script.execute: { id: send_dp_bool, dp: 0x01, val: false }
+    on_speed_set:
+      - lambda: |-
+          if (x >= 1 && x <= 12) id(send_dp_int)->execute(0x04, x);
+    on_oscillating_set:
+      - lambda: |-
+          if (id(g_syncing)) return;
+          id(push_oscmode)->execute(x ? id(g_last_oscmode) : 0);
+    on_preset_set:
+      - lambda: |-
+          int m = 1;
+          if (x == "Normal")       m = 1;
+          else if (x == "Auto")    m = 2;
+          else if (x == "Sleep")   m = 3;
+          else if (x == "Natural") m = 4;
+          else if (x == "Turbo")   m = 5;
+          else if (x == "Custom")  m = 6;
+          id(send_dp_int)->execute(0x02, m);
+
+# --- Native RGB Ambient Light ---
+output:
+  - platform: template
+    id: dummy_r
+    type: float
+    write_action:
+      - script.execute: push_rgb_state
+  - platform: template
+    id: dummy_g
+    type: float
+    write_action:
+      - script.execute: push_rgb_state
+  - platform: template
+    id: dummy_b
+    type: float
+    write_action:
+      - script.execute: push_rgb_state
+
+light:
+  - platform: rgb
+    id: rgb_light
+    name: "RGB Light"
+    red: dummy_r
+    green: dummy_g
+    blue: dummy_b
+    default_transition_length: 0s
+    restore_mode: ALWAYS_OFF
+
+# --- Switches ---
+switch:
+  - platform: template
+    id: h_osc_sw
+    name: "Horizontal Oscillation"
+    optimistic: true
+    turn_on_action:
+      - lambda: 'id(push_oscmode)->execute(id(g_oscmode) | 1);'
+    turn_off_action:
+      - lambda: 'id(push_oscmode)->execute(id(g_oscmode) & ~1);'
+
+  - platform: template
+    id: v_osc_sw
+    name: "Vertical Oscillation"
+    optimistic: true
+    turn_on_action:
+      - lambda: 'id(push_oscmode)->execute(id(g_oscmode) | 2);'
+    turn_off_action:
+      - lambda: 'id(push_oscmode)->execute(id(g_oscmode) & ~2);'
+
+  - platform: template
+    id: panel_sound_sw
+    name: "Panel Sound"
+    optimistic: true
+    turn_on_action:
+      - script.execute: { id: send_dp_bool, dp: 0x09, val: false }   # muteon=false
+    turn_off_action:
+      - script.execute: { id: send_dp_bool, dp: 0x09, val: true }    # muteon=true
+
+  - platform: template
+    id: auto_align_sw
+    name: "Auto Align"
+    optimistic: true
+    turn_on_action:
+      - script.execute: { id: send_dp_bool, dp: 0x0A, val: true }
+    turn_off_action:
+      - script.execute: { id: send_dp_bool, dp: 0x0A, val: false }
+
+  - platform: template
+    id: display_light_sw
+    name: "Display Light"
+    optimistic: true
+    turn_on_action:
+      - script.execute: { id: send_dp_bool, dp: 0x10, val: true }
+    turn_off_action:
+      - script.execute: { id: send_dp_bool, dp: 0x10, val: false }
+
+  - platform: template
+    id: child_lock_sw
+    name: "Child Lock"
+    optimistic: true
+    turn_on_action:
+      - script.execute: { id: send_dp_bool, dp: 0x11, val: true }
+    turn_off_action:
+      - script.execute: { id: send_dp_bool, dp: 0x11, val: false }
+
+# --- Selects ---
+select:
+  - platform: template
+    id: osc_mode_sel
+    name: "Oscillation Mode"
+    options: ["Off", "Horizontal", "Vertical", "Both (3D)"]
+    optimistic: true
+    set_action:
+      - lambda: |-
+          int v = (x == "Horizontal") ? 1 : (x == "Vertical") ? 2 : (x == "Both (3D)") ? 3 : 0;
+          id(push_oscmode)->execute(v);
+
+  - platform: template
+    id: rgb_mode_sel
+    name: "RGB Mode"
+    options: ["Constant", "Cycle", "Breath"]
+    optimistic: true
+    set_action:
+      - lambda: |-
+          int v = (x == "Cycle") ? 2 : (x == "Breath") ? 3 : 1;
+          id(send_dp_int)->execute(0x14, v);
+
+# --- Numbers (3D Angles, Oscillation Bounds, Timers, RGB Speed) ---
+number:
+  - platform: template
+    id: h_angle_num
+    name: "Horizontal Angle"
+    min_value: -75
+    max_value: 75
+    step: 5
+    unit_of_measurement: "°"
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(g_h_angle) = (int) x;
+          id(push_fixedconf)->execute();
+
+  - platform: template
+    id: v_angle_num
+    name: "Vertical Angle"
+    min_value: -30
+    max_value: 90
+    step: 5
+    unit_of_measurement: "°"
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(g_v_angle) = (int) x;
+          id(push_fixedconf)->execute();
+
+  - platform: template
+    id: osc_h_left
+    name: "Horizontal Oscillation Angle Left"
+    min_value: -75
+    max_value: 75
+    step: 5
+    unit_of_measurement: "°"
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(g_h_left) = (int) x;
+          id(push_cruiseconf)->execute();
+
+  - platform: template
+    id: osc_h_right
+    name: "Horizontal Oscillation Angle Right"
+    min_value: -75
+    max_value: 75
+    step: 5
+    unit_of_measurement: "°"
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(g_h_right) = (int) x;
+          id(push_cruiseconf)->execute();
+
+  - platform: template
+    id: osc_v_top
+    name: "Vertical Oscillation Angle Top"
+    min_value: -30
+    max_value: 90
+    step: 5
+    unit_of_measurement: "°"
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(g_v_top) = (int) x;
+          id(push_cruiseconf)->execute();
+
+  - platform: template
+    id: osc_v_bottom
+    name: "Vertical Oscillation Angle Bottom"
+    min_value: -30
+    max_value: 90
+    step: 5
+    unit_of_measurement: "°"
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(g_v_bottom) = (int) x;
+          id(push_cruiseconf)->execute();
+
+  - platform: template
+    id: timer_on_num
+    name: "Timer On"
+    min_value: 0
+    max_value: 720
+    step: 1
+    unit_of_measurement: "min"
+    optimistic: true
+    set_action:
+      - lambda: 'id(send_dp_int)->execute(0x0C, (int) x);'
+
+  - platform: template
+    id: timer_off_num
+    name: "Timer Off"
+    min_value: 0
+    max_value: 720
+    step: 1
+    unit_of_measurement: "min"
+    optimistic: true
+    set_action:
+      - lambda: 'id(send_dp_int)->execute(0x0D, (int) x);'
+
+  - platform: template
+    id: temp_offset_num
+    name: "Temperature Offset"
+    min_value: -10
+    max_value: 10
+    step: 1
+    entity_category: config
+    optimistic: true
+    set_action:
+      - lambda: 'id(send_dp_int)->execute(0x12, (int) x);'
+
+  - platform: template
+    id: rgb_speed_num
+    name: "RGB Breathing Speed"
+    min_value: 1
+    max_value: 3
+    step: 1
+    optimistic: true
+    set_action:
+      - lambda: 'id(send_dp_int)->execute(0x16, (int) x);'
+
+# --- Sensors & Diagnostics ---
+sensor:
+  - platform: template
+    id: temp_sensor
+    name: "Temperature"
+    device_class: temperature
+    state_class: measurement
+    unit_of_measurement: "°F"
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: fault_sensor
+    name: "Fault Code"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+    mac_address:
+      name: "MAC Address"
+  - platform: template
+    id: dp_dump
+    name: "DP Dump"
+    entity_category: diagnostic
+    disabled_by_default: true
+    update_interval: never
+
+button:
+  - platform: flashdump
+    name: "Flash Dump Tail"
+    entity_category: diagnostic
+  - platform: template
+    name: "Sync State"
+    entity_category: diagnostic
+    on_press:
+      - script.execute: send_state_query

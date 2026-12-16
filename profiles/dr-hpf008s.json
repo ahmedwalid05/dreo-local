@@ -1,0 +1,60 @@
+{
+  "model": "DR-HPF008S",
+  "marketing_name": "PolyFan 508S",
+  "type": "pedestal_circulator",
+  "fcc_id": "2A3SYHPF008S",
+  "module": {
+    "model": "MBL01",
+    "fcc_id": "2A3SYMBL01",
+    "chip": "bk7231n",
+    "soc_variant": "BL2028N",
+    "flash_size": "0x200000",
+    "stock_fw_tested": "3.8.3",
+    "bkcrypt_coeffs": "00000000000000000000000000000000"
+  },
+  "license": {
+    "comment": "Factory CBOR blob {sn,signature,client_id,client_secret} in Usr Config (0x1F2000 on tested unit); FlashDB KV40 also stores user_id and endpoint at ~0x1F3000.",
+    "offset": "0x1F2000",
+    "length": 512,
+    "search_from": "0x1E0000",
+    "search_to": "0x200000",
+    "expect_markers": ["sn", "signature"]
+  },
+  "upload": {
+    "endpoint": "/ota",
+    "min_body": 1023,
+    "max_body": 655360,
+    "multipart_footer_bytes": 46,
+    "comment": "HeFi 3.8.3 strips a fixed 46-byte Chrome WebKitFormBoundary footer. Verified zero-teardown OTA."
+  },
+  "images": {
+    "stock_rbl": "firmware/dr-hpf008s-stock.rbl",
+    "reader_rbl": null
+  },
+  "dp_map": {
+    "1":  {"key": "fanon",       "type": "bool",   "wire_type": 1, "entity": "fan",    "name": "Power"},
+    "2":  {"key": "mode",        "type": "enum",   "wire_type": 4, "entity": "fan",    "name": "Preset Mode", "map": {"1": "Normal", "2": "Natural", "3": "Sleep", "4": "Auto", "5": "Turbo"}},
+    "4":  {"key": "windlevel",   "type": "enum",   "wire_type": 4, "entity": "fan",    "name": "Speed", "range": [1, 9]},
+    "5":  {"key": "oscmode",     "type": "enum",   "wire_type": 4, "entity": "select", "name": "Oscillation Mode", "map": {"0": "Off", "1": "Horizontal", "2": "Vertical", "3": "Both (3D)"}},
+    "6":  {"key": "customconf",  "type": "string", "wire_type": 3, "entity": "text",   "name": "Custom Curve"},
+    "7":  {"key": "cruiseconf",  "type": "string", "wire_type": 3, "entity": "number", "name": "Oscillation Bounds (V_top,H_right,V_bottom,H_left)"},
+    "8":  {"key": "fixedconf",   "type": "string", "wire_type": 3, "entity": "number", "name": "Fixed Angle (V,H)"},
+    "9":  {"key": "muteon",      "type": "bool",   "wire_type": 1, "entity": "switch", "name": "Panel Sound (inverted)"},
+    "10": {"key": "alignon",     "type": "bool",   "wire_type": 1, "entity": "switch", "name": "Auto Align"},
+    "11": {"key": "temperature", "type": "int",    "wire_type": 2, "entity": "sensor", "name": "Temperature", "unit": "°F", "ro": true},
+    "12": {"key": "timeron.du",  "type": "int",    "wire_type": 2, "entity": "number", "name": "Timer On", "range": [0, 720]},
+    "13": {"key": "timeroff.du", "type": "int",    "wire_type": 2, "entity": "number", "name": "Timer Off", "range": [0, 720]},
+    "14": {"key": "scheon",      "type": "bool",   "wire_type": 1, "entity": "switch", "name": "Schedule"},
+    "15": {"key": "wrong",       "type": "enum",   "wire_type": 4, "entity": "sensor", "name": "Fault Code", "ro": true},
+    "16": {"key": "ledlevel",    "type": "enum",   "wire_type": 4, "entity": "select", "name": "Display Level"},
+    "17": {"key": "childlockon", "type": "bool",   "wire_type": 1, "entity": "switch", "name": "Child Lock"},
+    "18": {"key": "tempoffset",  "type": "int",    "wire_type": 2, "entity": "number", "name": "Temperature Offset", "range": [-10, 10]},
+    "19": {"key": "atmon",       "type": "bool",   "wire_type": 1, "entity": "light",  "name": "RGB Light"},
+    "20": {"key": "atmmode",     "type": "enum",   "wire_type": 4, "entity": "select", "name": "RGB Mode", "map": {"1": "Constant", "2": "Cycle", "3": "Breath"}},
+    "21": {"key": "atmbri",      "type": "enum",   "wire_type": 4, "entity": "light",  "name": "RGB Brightness", "range": [1, 3]},
+    "22": {"key": "atmspeed",    "type": "enum",   "wire_type": 4, "entity": "number", "name": "RGB Breathing Speed", "range": [1, 3]},
+    "23": {"key": "atmcolor",    "type": "int",    "wire_type": 2, "entity": "light",  "name": "RGB Color (0xRRGGBB)"}
+  },
+  "uart": { "baud": 115200, "framing": "55AA", "tx_pin": "TX1", "rx_pin": "RX1" },
+  "semantics": { "wire_enums": "enum_type4", "fixedconf_format": "V,H", "cruiseconf_format": "V_top,H_right,V_bottom,H_left" }
+}
