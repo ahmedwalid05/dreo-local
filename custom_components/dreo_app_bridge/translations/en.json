@@ -2,19 +2,22 @@
   "config": {
     "step": {
       "user": {
-        "description": "Bridge your ESPHome-flashed Dreo device to the Dreo app. Paste the factory license JSON ({sn, signature, ...}) recovered from the device.",
+        "description": "Bridge your ESPHome-flashed Dreo fan to the official Dreo app (cloud OTA pushes are blocked). Paste the factory license JSON ({sn, signature, client_id, client_secret}) recovered from flash.",
         "data": {
+          "model": "Fan model",
+          "fan_name": "Fan name (optional display label)",
           "license_json": "Factory license JSON",
           "fan_host": "Fan IP / host (ESPHome web server)",
           "user_id": "Dreo userId",
-          "client_id": "Dreo app client_id",
-          "client_secret": "Dreo app client_secret",
+          "client_id": "Dreo app client_id (auto-filled if in license JSON)",
+          "client_secret": "Dreo app client_secret (auto-filled if in license JSON)",
           "region": "Region"
         }
       }
     },
     "error": {
       "bad_license": "License JSON invalid or missing sn/signature.",
+      "missing_client_creds": "client_id and client_secret are required (either in license JSON or form fields).",
       "register_failed": "Cloud registration failed (check license/userId/region)."
     },
     "abort": { "already_configured": "This device is already bridged." }
