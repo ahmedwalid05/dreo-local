@@ -50,8 +50,14 @@ def load_profile(path: str) -> dict:
 
 
 # ---- HTTP helpers -------------------------------------------------------
+# HeFi 3.8.3's /ota handler strips a fixed 46-byte Chrome WebKitFormBoundary
+# footer (\r\n------WebKitFormBoundary<16 chars>--\r\n). A shorter boundary
+# truncates the trailing bytes of the RBL and causes rt_ota to reject it.
+MULTIPART_BOUNDARY = b"----WebKitFormBoundary0123456789ABCDEF"
+
+
 def _multipart(payload: bytes) -> bytes:
-    b = b"----WebKitFormBoundaryDREOSETUP"
+    b = MULTIPART_BOUNDARY
     return (b"--" + b + b"\r\n"
             b'Content-Disposition: form-data; name="firmware"; filename="fw.rbl"\r\n'
             b"Content-Type: application/octet-stream\r\n\r\n" +
@@ -70,6 +76,7 @@ def http_get(url: str, timeout=10):
 
 def http_post(url: str, payload: bytes, timeout=30):
     req = urllib.request.Request(url, data=_multipart(payload), method="POST")
+    req.add_header("Content-Type", "multipart/form-data; boundary=" + MULTIPART_BOUNDARY.decode())
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read()
